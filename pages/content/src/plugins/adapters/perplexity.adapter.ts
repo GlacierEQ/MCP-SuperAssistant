@@ -1,5 +1,6 @@
 import { BaseAdapterPlugin } from './base.adapter';
-import type { AdapterCapability, PluginContext } from '../plugin-types';
+import type { AdapterCapability, PluginContext, ChipAnchors } from '../plugin-types';
+import { inputChips } from '../../services/input-chips';
 
 /**
  * Perplexity Adapter for Perplexity AI (perplexity.ai)
@@ -22,25 +23,27 @@ export class PerplexityAdapter extends BaseAdapterPlugin {
   ];
 
   // CSS selectors for Perplexity's UI elements
-  // Updated selectors based on current Perplexity interface
+  // Updated selectors based on current Perplexity interface (Feb 2026 refresh)
   private readonly selectors = {
-    // Primary chat input selectors
-    CHAT_INPUT: '#ask-input[contenteditable="true"], #ask-input[role="textbox"], div[role="textbox"][contenteditable="true"], textarea[placeholder="Ask anything..."], textarea[placeholder="Ask follow-up"], textarea[placeholder*="Ask"], div[contenteditable="true"][data-lexical-editor="true"]',
-    // Submit button selectors (multiple fallbacks)
+    // Primary chat input selectors - Lexical editor with #ask-input
+    CHAT_INPUT: '#ask-input[contenteditable="true"], #ask-input[role="textbox"], div[role="textbox"][contenteditable="true"], div[contenteditable="true"][data-lexical-editor="true"]',
+    // Submit button selectors - No explicit submit button in new UI, Enter key is primary
     SUBMIT_BUTTON: 'button[aria-label="Submit"], button[aria-label="Send"], button[type="submit"]',
-    // File upload related selectors
-    FILE_UPLOAD_BUTTON: 'button[aria-label*="Attach"], button[aria-label*="attach"]',
-    FILE_INPUT: 'input[type="file"][multiple][accept*=".pdf"], input[type="file"][multiple]',
-    // Main panel and container selectors
-    MAIN_PANEL: '.main-content, .chat-container, .conversation-container',
+    // File upload related selectors - New "Add files or tools" button
+    FILE_UPLOAD_BUTTON: 'button[aria-label^="Add files"], button[aria-label*="Attach"], button[aria-label*="attach"]',
+    FILE_INPUT: 'input[type="file"][multiple][style="display: none;"], input[type="file"][multiple]',
+    // Main panel and container selectors - New grid-based layout with bg-raised
+    MAIN_PANEL: '.bg-raised, .main-content, .chat-container, .conversation-container',
     // Drop zones for file attachment
-    DROP_ZONE: 'textarea[placeholder*="Ask"], .input-area, .chat-input-container',
+    DROP_ZONE: '#ask-input, div[data-lexical-editor="true"], .input-area, .chat-input-container',
     // File preview elements
     FILE_PREVIEW: '.file-preview, .attachment-preview, .file-upload-preview',
-    // Button insertion points (for MCP popover) - looking for search/research toggle area
-    BUTTON_INSERTION_CONTAINER: 'div[role="radiogroup"].group.relative.isolate.flex, .flex.items-center, div.flex.items-end.gap-sm',
-    // Alternative insertion points
-    FALLBACK_INSERTION: '.input-area, .chat-input-container, .conversation-input'
+    // Button insertion points (for MCP popover) - New grid layout with col-start classes
+    // Left side: gap-sm flex col-start-1 row-start-2 (file upload area)
+    // Right side: flex items-center justify-self-end col-start-3 row-start-2 (model/voice buttons)
+    BUTTON_INSERTION_CONTAINER: 'div.gap-sm.flex.col-start-1.row-start-2, div.flex.items-center.justify-self-end.col-start-3.row-start-2, div[role="radiogroup"].group.relative.isolate.flex, div.flex.items-end.gap-sm',
+    // Alternative insertion points - Grid parent container
+    FALLBACK_INSERTION: '.px-3\\.5.grid-rows-1fr-auto, .input-area, .chat-input-container, .conversation-input'
   };
 
   // URL patterns for navigation tracking
@@ -126,6 +129,7 @@ export class PerplexityAdapter extends BaseAdapterPlugin {
     // Clean up UI integration
     this.cleanupUIIntegration();
     this.cleanupDOMObservers();
+    inputChips.teardown();
 
     // Reset setup flags
     this.storeEventListenersSetup = false;
@@ -165,7 +169,8 @@ export class PerplexityAdapter extends BaseAdapterPlugin {
     // Final cleanup
     this.cleanupUIIntegration();
     this.cleanupDOMObservers();
-    
+    inputChips.teardown();
+
     // Reset all setup flags
     this.storeEventListenersSetup = false;
     this.domObserversSetup = false;
@@ -176,7 +181,12 @@ export class PerplexityAdapter extends BaseAdapterPlugin {
    * Insert text into the Perplexity chat input field
    * Enhanced with better selector handling, event integration, and URL-specific methods
    */
-  async insertText(text: string, options?: { targetElement?: HTMLElement }): Promise<boolean> {
+  async insertText(text: string, options?: { targetElement?: HTMLElement; source?: 'instructions' | 'tool-result' | 'capture' | 'tab-content' | 'unknown'; label?: string }): Promise<boolean> {
+    if (inputChips.tryCapture(this, text, options)) {
+      this.emitExecutionCompleted('insertText', { text }, { success: true, method: 'chip-capture' });
+      return true;
+    }
+
     this.context.logger.debug(`Attempting to insert text into Perplexity chat input: ${text.substring(0, 50)}${text.length > 50 ? '...' : ''}`);
 
     let targetElement: HTMLElement | null = null;
@@ -205,9 +215,8 @@ export class PerplexityAdapter extends BaseAdapterPlugin {
       // Check if we're on the homepage and use the special method
       const currentUrl = window.location.href;
       if (currentUrl === 'https://www.perplexity.ai/' || currentUrl === 'https://perplexity.ai/' || true) {
-        // this.context.logger.debug('Homepage detected, using InputEvent method for text insertion');
-        this.context.logger.debug('Using InputEvent method for text insertion for all pages');
-        return await this.insertTextViaInputEvent(targetElement, text);
+        this.context.logger.debug('Using Lexical paste method for text insertion for all pages');
+        return await this.insertTextViaLexicalPaste(targetElement, text);
       }
 
       // // For other pages, use the existing method
@@ -251,53 +260,67 @@ export class PerplexityAdapter extends BaseAdapterPlugin {
   }
 
   /**
-   * Special method for inserting text on the homepage using InputEvent
+   * Insert text into Perplexity's Lexical contenteditable composer.
+   *
+   * Perplexity's composer is a Lexical editor. A synthetic InputEvent carrying a `data` payload
+   * (the previous approach) does NOT mutate Lexical's internal state — it silently no-ops, so the
+   * text never reaches the outgoing message even though the DOM briefly looks right. During the
+   * chip-flush-before-submit path this caused the injected payload to vanish while insertText still
+   * reported success. A synthetic `paste` carrying text/plain is processed by Lexical's paste
+   * handler, updates its state, enables the submit button, and preserves newlines.
+   *
+   * We APPEND (cursor to end) rather than replace so an already-typed user query is kept intact:
+   * [existing query] + blank line + [payload]. Lexical reconciles on the next tick, so we wait and
+   * then confirm the content actually grew — returning false on a genuine no-op so the caller
+   * (chip flush) restores the chips instead of silently dropping the payload.
    */
-  private async insertTextViaInputEvent(element: HTMLElement, text: string): Promise<boolean> {
+  private async insertTextViaLexicalPaste(element: HTMLElement, text: string): Promise<boolean> {
     try {
-      const originalValue = this.getElementContent(element);
-      
-      // Focus the element
-      element.focus();
+      const before = this.getElementContent(element);
 
-      // Select all existing content
+      // Focus and collapse the caret to the end of any existing content.
+      element.focus();
       const range = document.createRange();
       range.selectNodeContents(element);
+      range.collapse(false);
       const selection = window.getSelection();
       if (selection) {
         selection.removeAllRanges();
         selection.addRange(range);
       }
 
-      // Prepare text to enter with proper line breaks
-      const textToEnter = originalValue ? originalValue + '\n\n' + text : text;
-
-      // Use InputEvent instead of execCommand
-      element.dispatchEvent(new InputEvent('input', {
-        inputType: 'insertText',
-        data: textToEnter,
+      const toInsert = before ? '\n\n' + text : text;
+      const dataTransfer = new DataTransfer();
+      dataTransfer.setData('text/plain', toInsert);
+      element.dispatchEvent(new ClipboardEvent('paste', {
         bubbles: true,
-        cancelable: true
+        cancelable: true,
+        clipboardData: dataTransfer
       }));
 
-      // Also dispatch change event for compatibility
-      element.dispatchEvent(new Event('change', { bubbles: true }));
+      // Lexical applies the paste on the next tick — wait, then verify the write landed.
+      await new Promise(resolve => setTimeout(resolve, 50));
+      const after = this.getElementContent(element);
+      if (after.length <= before.length) {
+        this.context.logger.error('Perplexity Lexical paste did not change composer content');
+        this.emitExecutionFailed('insertText', 'Composer content unchanged after paste insertion');
+        return false;
+      }
 
-      // Emit success event
       this.emitExecutionCompleted('insertText', { text }, {
         success: true,
-        originalLength: originalValue.length,
+        originalLength: before.length,
         newLength: text.length,
-        totalLength: textToEnter.length,
-        method: 'InputEvent-homepage'
+        totalLength: after.length,
+        method: 'lexical-paste'
       });
 
-      this.context.logger.debug(`Text inserted successfully via InputEvent on homepage. Original: ${originalValue.length}, Added: ${text.length}, Total: ${textToEnter.length}`);
+      this.context.logger.debug(`Text inserted via Lexical paste. Before: ${before.length}, Added: ${text.length}, After: ${after.length}`);
       return true;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
-      this.context.logger.error(`InputEvent method failed: ${errorMessage}`);
-      this.emitExecutionFailed('insertText', `InputEvent method failed: ${errorMessage}`);
+      this.context.logger.error(`Lexical paste insertion failed: ${errorMessage}`);
+      this.emitExecutionFailed('insertText', `Lexical paste insertion failed: ${errorMessage}`);
       return false;
     }
   }
@@ -322,11 +345,32 @@ export class PerplexityAdapter extends BaseAdapterPlugin {
     }
   }
 
+  getChipAnchors(): ChipAnchors | null {
+    let input: HTMLElement | null = null;
+    for (const sel of this.selectors.CHAT_INPUT.split(', ')) {
+      input = document.querySelector(sel.trim()) as HTMLElement | null;
+      if (input) break;
+    }
+    if (!input) return null;
+    // Current UI: the rounded composer box (parent of the group/composer-row grid) is a vertical grid,
+    // so prepending adds a row above the input inside the box. Older fallbacks below would put the bar
+    // inside the flex input row and push the placeholder sideways.
+    const container = (input.closest('[class*="group/composer-row"]')?.parentElement
+      ?? input.closest('form')
+      ?? input.closest('.bg-raised')
+      ?? input.parentElement?.parentElement
+      ?? input.parentElement) as HTMLElement | null;
+    if (!container) return null;
+    return { input, container, submitButtonSelector: this.selectors.SUBMIT_BUTTON };
+  }
+
   /**
    * Submit the current text in the Perplexity chat input
    * Enhanced with multiple selector fallbacks and better error handling
    */
   async submitForm(options?: { formElement?: HTMLFormElement }): Promise<boolean> {
+    await inputChips.flushBeforeSubmit(this);
+
     this.context.logger.debug('Attempting to submit Perplexity chat input');
 
     // First try to find submit button
@@ -951,7 +995,41 @@ export class PerplexityAdapter extends BaseAdapterPlugin {
   private findButtonInsertionPoint(): { container: Element; insertAfter: Element | null } | null {
     this.context.logger.debug('Finding button insertion point for MCP popover');
 
-    // Try to find the search/research toggle area first (primary insertion point)
+    // Current UI (Nov 2026): "Add files, plugins, and more" button sits in the col-start-1 row-start-2 row,
+    // wrapped in a span. Insert after that wrapper so the MCP button lands beside it.
+    const addButton = document.querySelector('button[aria-label^="Add files"]');
+    const addRow = addButton?.closest('div.col-start-1.row-start-2');
+    if (addButton && addRow) {
+      let wrapper: Element = addButton;
+      while (wrapper.parentElement && wrapper.parentElement !== addRow) wrapper = wrapper.parentElement;
+      return { container: addRow, insertAfter: wrapper };
+    }
+
+    // New UI: Look for the left side action buttons container (gap-sm flex col-start-1 row-start-2)
+    // This is where the "Add files or tools" button is located
+    const leftActionsContainer = document.querySelector('div.gap-sm.flex.col-start-1.row-start-2, div.gap-sm.flex.col-start-1');
+    if (leftActionsContainer) {
+      this.context.logger.debug('Found left actions container (new grid UI)');
+      // Find the gap-xs flex items-center container inside
+      const innerContainer = leftActionsContainer.querySelector('div.gap-xs.flex.items-center');
+      if (innerContainer) {
+        // Insert after the file upload button
+        const fileUploadButton = innerContainer.querySelector('button[aria-label="Add files or tools"]');
+        return { container: innerContainer, insertAfter: fileUploadButton };
+      }
+      return { container: leftActionsContainer, insertAfter: null };
+    }
+
+    // Alternative: Right side actions container (flex items-center justify-self-end col-start-3 row-start-2)
+    const rightActionsContainer = document.querySelector('div.flex.items-center.justify-self-end.col-start-3.row-start-2, div.flex.items-center.justify-self-end.col-start-3');
+    if (rightActionsContainer) {
+      this.context.logger.debug('Found right actions container (new grid UI)');
+      // Insert at the beginning (before model selector)
+      const firstChild = rightActionsContainer.firstElementChild;
+      return { container: rightActionsContainer, insertAfter: null };
+    }
+
+    // Try to find the search/research toggle area (legacy/alternative)
     const radioGroup = document.querySelector('div[role="radiogroup"].group.relative.isolate.flex');
     if (radioGroup) {
       const container = radioGroup.closest('.flex.items-center');
@@ -966,12 +1044,13 @@ export class PerplexityAdapter extends BaseAdapterPlugin {
     const actionsContainer = document.querySelector('div.flex.items-end.gap-sm');
     if (actionsContainer) {
       this.context.logger.debug('Found actions container (fallback)');
-      const fileUploadButton = actionsContainer.querySelector('button[aria-label*="Attach"]');
+      const fileUploadButton = actionsContainer.querySelector('button[aria-label*="Attach"], button[aria-label="Add files or tools"]');
       return { container: actionsContainer, insertAfter: fileUploadButton };
     }
 
-    // Try fallback selectors
+    // Try fallback selectors for grid parent
     const fallbackSelectors = [
+      '.px-3\\.5.grid-rows-1fr-auto',
       '.input-area .actions',
       '.chat-input-actions',
       '.conversation-input .actions'
